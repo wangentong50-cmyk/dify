@@ -126,3 +126,34 @@ def test_expand_tokens_with_subtokens_filters_stopwords_from_subtokens() -> None
     assert "alpha" in expanded
     assert "beta" in expanded
     assert "during" not in expanded
+
+
+def test_extract_keywords_recovers_words_jieba_cannot_group(
+    fake_jieba: Callable[..., types.ModuleType],
+) -> None:
+    # jieba TF-IDF returns nothing for Arabic/Cyrillic text (every letter is
+    # its own token and short tokens are dropped) and fragments for accented
+    # Latin words; the handler must still return the whole words.
+    fake_jieba(default_tfidf=_RecordingTFIDF(keywords=[]))
+    handler = JiebaKeywordTableHandler()
+
+    arabic = handler.extract_keywords("الذكاء الاصطناعي يغير طريقة عمل الشركات في العراق")
+    assert {"الذكاء", "الاصطناعي", "الشركات", "العراق"} <= arabic
+
+    russian = handler.extract_keywords("Искусственный интеллект меняет работу компаний")
+    assert {"Искусственный", "интеллект", "компаний"} <= russian
+
+    fake_jieba(default_tfidf=_RecordingTFIDF(keywords=["Le", "Paris", "ais", "bre", "caf", "est", "fran", "tr"]))
+    handler = JiebaKeywordTableHandler()
+    french = handler.extract_keywords("Le café français est très célèbre à Paris")
+    assert {"café", "français", "célèbre", "très"} <= french
+    assert not {"caf", "fran", "ais", "bre", "tr"} & french
+
+
+def test_extract_keywords_leaves_ascii_and_cjk_to_tfidf(
+    fake_jieba: Callable[..., types.ModuleType],
+) -> None:
+    fake_jieba(default_tfidf=_RecordingTFIDF(keywords=[]))
+    handler = JiebaKeywordTableHandler()
+
+    assert handler.extract_keywords("machine learning 机器学习") == set()
