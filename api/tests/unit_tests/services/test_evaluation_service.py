@@ -2,6 +2,8 @@
 
 import io
 import json
+import re
+import zipfile
 import threading
 import time
 from collections.abc import Callable
@@ -10,7 +12,7 @@ from functools import partial
 from unittest.mock import MagicMock, create_autospec
 
 import pytest
-from openpyxl import load_workbook
+from openpyxl import Workbook, load_workbook
 from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
@@ -544,6 +546,56 @@ def test_parse_xlsx_dataset_allows_an_unused_trailing_column() -> None:
     items = EvaluationService._parse_dataset(dataset.getvalue(), filename)
 
     assert [item.inputs for item in items] == [{"query": "question"}]
+
+
+def _xlsx_with_formula_expected_output(*, cached_result: str | None) -> bytes:
+    """Build a dataset whose expected_output is ``=UPPER(B2)``.
+
+    ``cached_result`` simulates a workbook saved by a spreadsheet
+    application, which stores the calculated value next to the formula;
+    ``None`` simulates a library-generated workbook with no saved result.
+    """
+    workbook = Workbook()
+    worksheet = workbook.active
+    assert worksheet is not None
+    worksheet.append(["index", "query", "expected_output"])
+    worksheet.append([1, "hello", "=UPPER(B2)"])
+    buffer = io.BytesIO()
+    workbook.save(buffer)
+    workbook.close()
+    if cached_result is None:
+        return buffer.getvalue()
+
+    source = zipfile.ZipFile(io.BytesIO(buffer.getvalue()))
+    output = io.BytesIO()
+    with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
+        for item in source.infolist():
+            data = source.read(item.filename)
+            if item.filename == "xl/worksheets/sheet1.xml":
+                sheet = data.decode()
+                sheet = sheet.replace('<c r="C2">', '<c r="C2" t="str">')
+                sheet = re.sub(r"(<c r=\"C2\"[^>]*><f>[^<]*</f>)<v></v>", rf"\1<v>{cached_result}</v>", sheet)
+                data = sheet.encode()
+            archive.writestr(item, data)
+    return output.getvalue()
+
+
+def test_parse_xlsx_dataset_uses_saved_formula_result() -> None:
+    items = EvaluationService._parse_dataset(
+        _xlsx_with_formula_expected_output(cached_result="HELLO"),
+        "dataset.xlsx",
+    )
+
+    assert items[0].inputs == {"query": "hello"}
+    assert items[0].expected_output == "HELLO"
+
+
+def test_parse_xlsx_dataset_rejects_formula_without_saved_result() -> None:
+    with pytest.raises(EvaluationDatasetInvalidError, match="formula cells C2 have no saved result"):
+        EvaluationService._parse_dataset(
+            _xlsx_with_formula_expected_output(cached_result=None),
+            "dataset.xlsx",
+        )
 
 
 def test_parse_dataset_preserves_optional_agent_success_criteria() -> None:
